@@ -1,0 +1,646 @@
+import os
+import json
+import time
+import uuid
+import hmac
+import sqlite3
+import logging
+import threading
+from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+
+import requests
+import docker
+from fastapi import FastAPI, Header, HTTPException
+from openai import OpenAI
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("netbox-agent")
+
+# =========================
+# 配置
+# =========================
+
+NETBOX_URL = os.getenv("NETBOX_URL", "").rstrip("/")
+NETBOX_API_TOKEN = os.getenv("NETBOX_API_TOKEN", "")
+NETBOX_CONTAINER_NAME = os.getenv("NETBOX_CONTAINER_NAME", "")
+
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+DEEPSEEK_BASE_URL = os.getenv(
+    "DEEPSEEK_BASE_URL", "https://api.deepseek.com"
+)
+DEEPSEEK_MODEL = os.getenv(
+    "DEEPSEEK_MODEL", "deepseek-flash"
+)
+
+CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_SECONDS", "60"))
+FAILURE_THRESHOLD = int(os.getenv("FAILURE_THRESHOLD", "3"))
+LOG_TAIL = int(os.getenv("DOCKER_LOG_TAIL", "120"))
+
+ADMIN_TOKEN = os.getenv("SRE_ADMIN_TOKEN", "")
+DB_PATH = os.getenv("DATABASE_PATH", "/data/agent.db")
+
+docker_client = docker.from_env()
+
+llm = (
+    OpenAI(
+        api_key=DEEPSEEK_API_KEY,
+        base_url=DEEPSEEK_BASE_URL
+    )
+    if DEEPSEEK_API_KEY else None
+)
+
+stop_event = threading.Event()
+
+state = {
+    "failure_count": 0,
+    "last_check": None,
+    "last_result": None
+}
+
+
+def now():
+    return datetime.now(timezone.utc).astimezone().isoformat()
+
+
+# =========================
+# 数据库
+# =========================
+
+def connect_db():
+    return sqlite3.connect(DB_PATH)
+
+
+def init_db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+
+    with connect_db() as conn:
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS diagnostics (
+            id TEXT PRIMARY KEY,
+            created_at TEXT,
+            diagnosis TEXT,
+            tool_trace TEXT,
+            status TEXT
+        )
+        """)
+
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS approvals (
+            id TEXT PRIMARY KEY,
+            diagnostic_id TEXT,
+            created_at TEXT,
+            status TEXT,
+            result TEXT
+        )
+        """)
+
+
+# =========================
+# NetBox API 检测
+# =========================
+
+def check_netbox():
+
+    headers = {
+        "Authorization": f"Bearer {NETBOX_API_TOKEN}",
+        "Accept": "application/json"
+    }
+
+    try:
+        response = requests.get(
+            f"{NETBOX_URL}/api/status/",
+            headers=headers,
+            timeout=8
+        )
+
+        response.raise_for_status()
+
+        return {
+            "ok": True,
+            "http_status": response.status_code,
+            "data": response.json()
+        }
+
+    except Exception as exc:
+
+        return {
+            "ok": False,
+            "error": str(exc)
+        }
+
+
+# =========================
+# Docker 容器检测
+# =========================
+
+def get_container_status():
+
+    try:
+        container = docker_client.containers.get(
+            NETBOX_CONTAINER_NAME
+        )
+
+        container.reload()
+
+        return {
+            "ok": True,
+            "name": container.name,
+            "status": container.status,
+            "restart_count": container.attrs.get(
+                "RestartCount", 0
+            ),
+            "health": container.attrs.get(
+                "State", {}
+            ).get("Health", {}).get(
+                "Status", "not-configured"
+            )
+        }
+
+    except Exception as exc:
+
+        return {
+            "ok": False,
+            "error": str(exc)
+        }
+
+
+# =========================
+# Docker 日志
+# =========================
+
+def get_container_logs():
+
+    try:
+        container = docker_client.containers.get(
+            NETBOX_CONTAINER_NAME
+        )
+
+        logs = container.logs(
+            tail=LOG_TAIL,
+            timestamps=True
+        ).decode("utf-8", errors="replace")
+
+        return {
+            "ok": True,
+            "logs": logs[-16000:]
+        }
+
+    except Exception as exc:
+
+        return {
+            "ok": False,
+            "error": str(exc)
+        }
+
+
+# =========================
+# Tool Calling 工具定义
+# =========================
+
+TOOLS = [
+
+    {
+        "type": "function",
+        "function": {
+            "name": "get_netbox_status",
+            "description": "检测 NetBox API 健康状态",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+
+    {
+        "type": "function",
+        "function": {
+            "name": "get_container_status",
+            "description": "获取 NetBox Docker 容器状态",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+
+    {
+        "type": "function",
+        "function": {
+            "name": "get_container_logs",
+            "description": "获取 NetBox 容器最近日志",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    }
+]
+
+
+# =========================
+# 本地工具执行器
+# =========================
+
+def execute_tool(name):
+
+    if name == "get_netbox_status":
+        return check_netbox()
+
+    if name == "get_container_status":
+        return get_container_status()
+
+    if name == "get_container_logs":
+        return get_container_logs()
+
+    return {"error": "工具不存在"}
+
+
+# =========================
+# DeepSeek Agent
+# =========================
+
+def diagnose(status):
+
+    if not llm:
+        return "未配置 DeepSeek API Key，无法进行 AI 诊断。", []
+
+    messages = [
+
+        {
+            "role": "system",
+            "content": """
+你是一个专业的 SRE 运维诊断 Agent。
+
+你可以调用工具：
+1. 查询 NetBox API 状态
+2. 查询 Docker 容器状态
+3. 查询 Docker 容器日志
+
+请根据真实工具返回结果分析故障。
+
+输出：
+1. 故障现象
+2. 故障原因
+3. 日志证据
+4. 处理建议
+5. 是否建议重启
+6. 重启风险
+
+严禁直接执行重启。
+所有重启操作必须由管理员审批。
+请使用中文回答。
+"""
+        },
+
+        {
+            "role": "user",
+            "content": json.dumps(
+                status,
+                ensure_ascii=False
+            )
+        }
+    ]
+
+    trace = []
+
+    for _ in range(5):
+
+        response = llm.chat.completions.create(
+            model=DEEPSEEK_MODEL,
+            messages=messages,
+            tools=TOOLS,
+            tool_choice="auto",
+            temperature=0.2,
+            extra_body={
+                "thinking": {"type": "disabled"}
+            }
+        )
+
+        msg = response.choices[0].message
+
+        if not msg.tool_calls:
+            return msg.content or "没有生成诊断结果", trace
+
+        messages.append(
+            msg.model_dump(exclude_none=True)
+        )
+
+        for call in msg.tool_calls:
+
+            result = execute_tool(
+                call.function.name
+            )
+
+            trace.append({
+                "tool": call.function.name,
+                "result": result
+            })
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": json.dumps(
+                    result,
+                    ensure_ascii=False
+                )
+            })
+
+    return "达到最大工具调用次数，请人工检查。", trace
+
+
+# =========================
+# 创建诊断和审批记录
+# =========================
+
+def create_diagnostic(status):
+
+    diagnostic_id = str(uuid.uuid4())
+    approval_id = str(uuid.uuid4())
+
+    diagnosis, trace = diagnose(status)
+
+    with connect_db() as conn:
+
+        conn.execute(
+            """
+            INSERT INTO diagnostics
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                diagnostic_id,
+                now(),
+                diagnosis,
+                json.dumps(trace, ensure_ascii=False),
+                "pending"
+            )
+        )
+
+        conn.execute(
+            """
+            INSERT INTO approvals
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                approval_id,
+                diagnostic_id,
+                now(),
+                "pending",
+                None
+            )
+        )
+
+    log.warning(
+        "诊断记录已创建: %s",
+        diagnostic_id
+    )
+
+
+# =========================
+# 定时监控
+# =========================
+
+def monitor_loop():
+
+    while not stop_event.is_set():
+
+        result = check_netbox()
+
+        state["last_check"] = now()
+        state["last_result"] = result
+
+        if result["ok"]:
+
+            state["failure_count"] = 0
+
+        else:
+
+            state["failure_count"] += 1
+
+            log.error(
+                "NetBox 检测失败: %s",
+                result
+            )
+
+            if state["failure_count"] >= FAILURE_THRESHOLD:
+
+                state["failure_count"] = 0
+
+                try:
+                    create_diagnostic(result)
+
+                except Exception:
+                    log.exception("AI诊断失败")
+
+        stop_event.wait(CHECK_INTERVAL)
+
+
+# =========================
+# 管理认证
+# =========================
+
+def require_admin(token):
+
+    if (
+        not ADMIN_TOKEN
+        or not token
+        or not hmac.compare_digest(token, ADMIN_TOKEN)
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="管理员认证失败"
+        )
+
+
+# =========================
+# FastAPI
+# =========================
+
+@asynccontextmanager
+async def lifespan(app):
+
+    init_db()
+
+    thread = threading.Thread(
+        target=monitor_loop,
+        daemon=True
+    )
+
+    thread.start()
+
+    yield
+
+    stop_event.set()
+    thread.join(timeout=3)
+
+
+app = FastAPI(
+    title="NetBox SRE Agent",
+    lifespan=lifespan
+)
+
+
+@app.get("/healthz")
+def healthz():
+
+    return {
+        "status": "running",
+        "time": now()
+    }
+
+
+@app.get("/api/status")
+def api_status(
+    x_admin_token: str = Header(None)
+):
+
+    require_admin(x_admin_token)
+
+    return {
+        **state,
+        "container": get_container_status()
+    }
+
+
+@app.get("/api/diagnostics")
+def diagnostics(
+    x_admin_token: str = Header(None)
+):
+
+    require_admin(x_admin_token)
+
+    with connect_db() as conn:
+
+        rows = conn.execute(
+            "SELECT * FROM diagnostics ORDER BY created_at DESC"
+        ).fetchall()
+
+    return rows
+
+
+@app.get("/api/approvals")
+def approvals(
+    x_admin_token: str = Header(None)
+):
+
+    require_admin(x_admin_token)
+
+    with connect_db() as conn:
+
+        rows = conn.execute(
+            "SELECT * FROM approvals ORDER BY created_at DESC"
+        ).fetchall()
+
+    return rows
+
+
+# =========================
+# 人工审批后执行重启
+# =========================
+
+@app.post("/api/approvals/{approval_id}/approve")
+def approve(
+    approval_id: str,
+    x_admin_token: str = Header(None)
+):
+
+    require_admin(x_admin_token)
+
+    with connect_db() as conn:
+
+        row = conn.execute(
+            "SELECT * FROM approvals WHERE id=?",
+            (approval_id,)
+        ).fetchone()
+
+        if not row:
+            raise HTTPException(404, "审批记录不存在")
+
+        if row[3] != "pending":
+            raise HTTPException(409, "审批记录已经处理")
+
+    try:
+
+        # 只允许重启配置中的 NetBox 容器
+        container = docker_client.containers.get(
+            NETBOX_CONTAINER_NAME
+        )
+
+        container.restart(timeout=30)
+
+        result = {
+            "ok": True,
+            "container": container.name,
+            "time": now()
+        }
+
+    except Exception as exc:
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(exc)
+        )
+
+    with connect_db() as conn:
+
+        conn.execute(
+            """
+            UPDATE approvals
+            SET status=?, result=?
+            WHERE id=?
+            """,
+            (
+                "approved_executed",
+                json.dumps(result),
+                approval_id
+            )
+        )
+
+        conn.execute(
+            """
+            UPDATE diagnostics
+            SET status=?
+            WHERE id=?
+            """,
+            (
+                "approved_executed",
+                row[1]
+            )
+        )
+
+    return result
+
+
+@app.post("/api/approvals/{approval_id}/reject")
+def reject(
+    approval_id: str,
+    x_admin_token: str = Header(None)
+):
+
+    require_admin(x_admin_token)
+
+    with connect_db() as conn:
+
+        row = conn.execute(
+            "SELECT * FROM approvals WHERE id=?",
+            (approval_id,)
+        ).fetchone()
+
+        if not row:
+            raise HTTPException(404, "审批记录不存在")
+
+        if row[3] != "pending":
+            raise HTTPException(409, "审批记录已经处理")
+
+        conn.execute(
+            "UPDATE approvals SET status=? WHERE id=?",
+            ("rejected", approval_id)
+        )
+
+    return {
+        "ok": True,
+        "status": "rejected"
+    }

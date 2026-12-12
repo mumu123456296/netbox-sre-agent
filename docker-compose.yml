@@ -1,0 +1,32 @@
+services:
+  agent:
+    build: .
+    container_name: netbox-sre-agent
+    restart: unless-stopped
+
+    env_file:
+      - .env
+
+    ports:
+      - "8090:8080"
+
+    volumes:
+      #Docker Socket
+      - /var/run/docker.sock:/var/run/docker.sock
+
+      #Agent 数据持久化
+      - agent-data:/data/applications/agent/netbox-sre-agent/data
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  agent-data:
